@@ -2,9 +2,9 @@ package client
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"net"
+	"sync"
 
 	"github.com/andydunstall/yamux"
 	"go.uber.org/zap"
@@ -50,8 +50,11 @@ type listener struct {
 
 	// sess contains the connected yamux session to the Piko server.
 	//
-	// This is used to accept incoming multiplexed connections.
+	// This is used to accept incoming multiplexed connections. It's replaced
+	// on reconnect while Close or Shutdown may run from another goroutine, so
+	// it's guarded by mu.
 	sess *yamux.Session
+	mu   sync.Mutex
 
 	// closeCtx closes the listener on listener.Close()
 	closeCtx    context.Context
@@ -77,7 +80,7 @@ func (l *listener) Accept() (net.Conn, error) {
 
 func (l *listener) AcceptWithContext(ctx context.Context) (net.Conn, error) {
 	for {
-		conn, err := l.sess.AcceptStreamWithContext(ctx)
+		conn, err := l.session().AcceptStreamWithContext(ctx)
 		if err == nil {
 			return conn, nil
 		}
@@ -86,13 +89,24 @@ func (l *listener) AcceptWithContext(ctx context.Context) (net.Conn, error) {
 			return nil, ctx.Err()
 		}
 
-		if errors.Is(err, yamux.ErrSessionShutdown) || errors.Is(err, net.ErrClosed) {
+		// Whether the listener was closed is decided by the listener itself,
+		// not by the error, as the error doesn't say which end closed the
+		// session. When the server closes it, such as when the node shuts
+		// down during a deploy, the websocket reports net.ErrClosed and yamux
+		// reports that as the shutdown cause, the same error a local Close
+		// gives. Treating that as closed would stop the listener for good
+		// instead of reconnecting to another node.
+		if l.closeCtx.Err() != nil {
 			return nil, ErrClosed
 		}
 
 		l.logger.Warn("disconnected; reconnecting", zap.Error(err))
 
 		if err := l.connect(l.closeCtx); err != nil {
+			if l.closeCtx.Err() != nil {
+				// Closed while reconnecting.
+				return nil, ErrClosed
+			}
 			return nil, fmt.Errorf("connect: %w", err)
 		}
 	}
@@ -103,22 +117,24 @@ func (l *listener) Addr() net.Addr {
 }
 
 func (l *listener) Close() error {
-	// Cancel to stop reconnect attempts.
+	// Cancel to stop reconnect attempts. This must come before the session
+	// is closed, so Accept sees the listener as closed when it wakes.
 	l.closeCancel()
-	if l.sess != nil {
+	if sess := l.session(); sess != nil {
 		// Stop accepting connections. This notifies the server that this
 		// upstream is no longer accepting connections.
-		return l.sess.GoAway()
+		return sess.GoAway()
 	}
 	return nil
 }
 
 func (l *listener) Shutdown() error {
-	// Cancel to stop reconnect attempts.
+	// Cancel to stop reconnect attempts. This must come before the session
+	// is closed, so Accept sees the listener as closed when it wakes.
 	l.closeCancel()
-	if l.sess != nil {
+	if sess := l.session(); sess != nil {
 		// Close the underlying connection.
-		return l.sess.Close()
+		return sess.Close()
 	}
 	return nil
 }
@@ -135,6 +151,17 @@ func (l *listener) connect(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+
+	l.mu.Lock()
+	defer l.mu.Unlock()
+
+	// If the listener was closed while connecting, Close or Shutdown only saw
+	// the previous session, so nothing would close this one.
+	if l.closeCtx.Err() != nil {
+		_ = sess.Close()
+		return ErrClosed
+	}
+
 	// Close the previous session before replacing it. On reconnect the old
 	// session's underlying connection would otherwise be abandoned, leaking its
 	// websocket plus yamux recv/send goroutines until GC (if ever).
@@ -143,6 +170,12 @@ func (l *listener) connect(ctx context.Context) error {
 	}
 	l.sess = sess
 	return nil
+}
+
+func (l *listener) session() *yamux.Session {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	return l.sess
 }
 
 var _ Listener = &listener{}
