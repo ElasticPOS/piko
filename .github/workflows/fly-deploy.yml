@@ -1,25 +1,64 @@
 # See https://fly.io/docs/app-guides/continuous-deployment-with-github-actions/
+#
+# Deploys the Piko cluster to production, only when asked to and never on a
+# merge. A deploy restarts every node, which drops each connected upstream
+# (every till's tunnel) once, so merging a change that doesn't touch the server,
+# such as the client or CI, mustn't do it. Test a change on its PR preview
+# (fly-preview.yml) first.
+#
+# To deploy, tag the commit and push the tag:
+#
+#   git fetch origin
+#   git tag prod-2026-12-15 origin/main
+#   git push origin prod-2026-12-15
+#
+# Add .2, .3, … for further deploys on the same day. To roll back, or to
+# redeploy, run this workflow from the Actions tab with an earlier tag.
+#
+# The tags are prod-*, not v*: v* tags come from upstream andydunstall/piko and
+# start release.yaml, and pushing those must never deploy.
 
 name: Fly Deploy
 on:
   push:
-    branches:
-      - main
-    # A push that only changes CI config (such as the PR preview workflow)
-    # ships no new server code, so it shouldn't roll the prod cluster.
-    paths-ignore:
-      - '.github/**'
+    tags:
+      - 'prod-*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The prod-* tag to deploy
+        required: true
+        type: string
+
 jobs:
   deploy:
     name: Deploy Piko cluster
     runs-on: ubuntu-latest
-    concurrency: deploy-group    # optional: ensure only one action runs at a time
+    # Deploys run one at a time, and a queued one waits instead of cancelling
+    # the one in progress.
+    concurrency:
+      group: deploy-group
+      cancel-in-progress: false
+    env:
+      TAG: ${{ inputs.tag || github.ref_name }}
     steps:
+      - name: Refuse anything but a prod tag
+        run: |
+          if ! [[ "$TAG" =~ ^prod-[A-Za-z0-9._-]+$ ]]; then
+            echo "::error::Not a prod-* tag: $TAG"
+            exit 1
+          fi
+
+      # Fails if the tag doesn't exist, so only a tagged commit is deployed.
       - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.TAG }}
+
       - uses: superfly/flyctl-actions/setup-flyctl@master
 
       - name: Deploy to Fly.io
-        run: flyctl deploy --remote-only
+        # The image label shows which tag each release is in `fly releases`.
+        run: flyctl deploy --remote-only --image-label "$TAG"
         env:
           FLY_API_TOKEN: ${{ secrets.FLY_API_TOKEN }}
 
