@@ -6,27 +6,28 @@
 # such as the client or CI, mustn't do it. Test a change on its PR preview
 # (fly-preview.yml) first.
 #
-# To deploy, tag the commit and push the tag:
+# To deploy, tag the commit with a version and push the tag:
 #
 #   git fetch origin
-#   git tag prod-2026-12-15 origin/main
-#   git push origin prod-2026-12-15
+#   git tag v1.0.0 origin/main
+#   git push origin v1.0.0
 #
-# Add .2, .3, … for further deploys on the same day. To roll back, or to
-# redeploy, run this workflow from the Actions tab with an earlier tag.
+# To roll back, or to redeploy, run this workflow from the Actions tab with an
+# earlier tag.
 #
-# The tags are prod-*, not v*: v* tags come from upstream andydunstall/piko and
-# start release.yaml, and pushing those must never deploy.
+# Only v1.0.0 and up deploy. Upstream andydunstall/piko's own tags (v0.1.0 …
+# v0.10.0) are in local clones, and pushing one of those must never deploy
+# upstream's code.
 
 name: Fly Deploy
 on:
   push:
     tags:
-      - 'prod-*'
+      - 'v[1-9]*'
   workflow_dispatch:
     inputs:
       tag:
-        description: The prod-* tag to deploy
+        description: The version tag to deploy, such as v1.0.0
         required: true
         type: string
 
@@ -42,10 +43,10 @@ jobs:
     env:
       TAG: ${{ inputs.tag || github.ref_name }}
     steps:
-      - name: Refuse anything but a prod tag
+      - name: Refuse anything but a v1.0.0-or-later version tag
         run: |
-          if ! [[ "$TAG" =~ ^prod-[A-Za-z0-9._-]+$ ]]; then
-            echo "::error::Not a prod-* tag: $TAG"
+          if ! [[ "$TAG" =~ ^v[1-9][0-9]*\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Not a vX.Y.Z tag at v1.0.0 or later: $TAG"
             exit 1
           fi
 

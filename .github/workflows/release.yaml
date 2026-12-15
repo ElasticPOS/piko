@@ -1,25 +1,41 @@
 name: Create release
 
+# Publishes a GitHub release with the piko binaries for each version tag,
+# alongside the prod deploy (fly-deploy.yml) that the same tag starts.
+#
+# Only v1.0.0 and up, as in fly-deploy.yml: upstream andydunstall/piko's own
+# v0.x tags are in local clones and must not be released from this fork.
+#
+# Upstream's version of this workflow also bumped the Helm chart (a bot commit
+# pushed straight to main) and published a Docker image to ghcr.io under the
+# account that pushed the tag. The fork deploys to Fly and uses neither, so
+# both were removed.
+
 on:
   push:
     tags:
-      - "v*"
+      - "v[1-9]*"
 
 env:
   GH_TAG: ${{github.ref_name}}
 
 permissions:
   contents: write
-  packages: write
 
 jobs:
   # # # # # # # # # # # # # # # # #
   # Binaries & GH Releases
   # # # # # # # # # # # # # # # # #
   build-release-binaries:
-    name: Build Relase Binaries
+    name: Build Release Binaries
     runs-on: ubuntu-latest
     steps:
+      - name: Refuse anything but a v1.0.0-or-later version tag
+        run: |
+          if ! [[ "$GH_TAG" =~ ^v[1-9][0-9]*\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::Not a vX.Y.Z tag at v1.0.0 or later: $GH_TAG"
+            exit 1
+          fi
       # https://github.com/actions/checkout
       - uses: actions/checkout@v4
       # Build the binaries using the `build/artifacts.sh` script in the repo
@@ -46,66 +62,3 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: build/release.sh $GH_TAG
-  
-  # # # # # # # # # # # # # # # # #
-  # Update Helm Chart
-  # # # # # # # # # # # # # # # # #
-  update-helm-chart-version:
-    name: Update Helm Chart Version
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Update Chart
-        # https://github.com/marketplace/actions/github-push
-        run: |
-          CAPTURE_GROUP="appVersion:\ \"v[0-9]\+\.[0-9]\+\.[0-9]\+\""
-          REPLACEMENT="appVersion\:\ \"$GH_TAG\""
-          echo "Updating Piko Helm Chart to Version $GH_TAG"
-          sed -i'' "s/$CAPTURE_GROUP/$REPLACEMENT/" $GITHUB_WORKSPACE/operations/helm/piko/Chart.yaml
-          git config user.name "github-actions[bot]"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git commit -am "[bot] bump helm chart to version $GH_TAG"
-          git push origin HEAD:main
-
-  # # # # # # # # # # # # # # # # #
-  # Build & Publish Containers
-  # # # # # # # # # # # # # # # # #
-  docker-containers:
-    name: Build & Publish Containers
-    runs-on: ubuntu-latest
-    permissions:
-      packages: write
-      contents: read
-    steps:
-      - name: Check out the repo
-        uses: actions/checkout@v4
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@v3
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Login to GHCR
-        uses: docker/login-action@v3
-        with:
-          registry: ghcr.io
-          username: ${{ github.repository_owner }}
-          password: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Configure Docker Tags
-        # https://github.com/docker/metadata-action
-        id: meta
-        uses: docker/metadata-action@v5
-        with:
-          images: ghcr.io/${{github.actor}}/piko
-
-      - name: Build and push
-        uses: docker/build-push-action@v6
-        with:
-          context: .
-          build-args: version=${{github.ref_name}}
-          file: build/Dockerfile
-          platforms: linux/arm64,linux/amd64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
