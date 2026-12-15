@@ -1,0 +1,222 @@
+# Ephemeral per-PR Piko clusters on Fly.io.
+#
+# Every pull request deploys its branch to its OWN throwaway Fly app,
+# `piko-pr-<number>`, apart from production (`piko-fragrant-voice-7319`). The
+# app is destroyed when the PR closes, whether merged or not. Nothing here
+# touches the prod app: fly-deploy.yml still only deploys on push to main.
+#
+# Isolation from prod: entrypoint.sh discovers cluster members through
+# `${FLY_APP_NAME}.internal`, which only resolves the machines of that one app,
+# so a preview's nodes gossip among themselves and never join the prod cluster
+# even though both share the org's private network. A preview has its own
+# `*.fly.dev` hostname and IPs; harmonypos.harmonypos.io keeps pointing at prod.
+#
+# Each preview runs TWO machines in fra so a change is exercised across a real
+# cluster (gossip, and requests forwarded to the node holding the upstream),
+# not just on a single node. Upstream tunnels are long-lived, so machines don't
+# scale to zero (fly.toml: auto_stop_machines = false); a preview costs two
+# small machines for as long as its PR stays open.
+#
+# ── One-time setup (a maintainer does this once) ────────────────────────────
+#   Repo secrets (Settings → Secrets and variables → Actions → Secrets):
+#     FLY_PREVIEW_TOKEN      — ORG-scoped token (`fly tokens create org <org>`),
+#                              needed to CREATE the per-PR apps. The prod
+#                              FLY_API_TOKEN is app-scoped and can't create them.
+#     PREVIEW_ADMIN_PASSWORD — password for the preview's admin panel (:8002).
+#                              Required: the panel is public and serves
+#                              /debug/pprof, so a preview never runs it open.
+#     KEYTANA_PUBLIC_KEY     — optional, keytana's RSA PUBLIC key (PEM), the
+#                              same value as the prod app's secret. When set,
+#                              upstreams need a valid license token, as in prod.
+#                              When unset, upstream auth is DISABLED and anyone
+#                              who finds the preview URL can register an
+#                              endpoint for as long as the PR stays open.
+#   Repo variable (… → Variables):
+#     FLY_ORG                — the Fly org slug ("oneclick-879").
+#
+# Until FLY_ORG is set the whole workflow is a no-op rather than a red X on
+# every PR. Fork PRs get no secrets, and Dependabot PRs only get Dependabot
+# secrets, so both are skipped; same-repo branch PRs work fully.
+
+name: Fly PR Preview
+
+on:
+  pull_request:
+    types: [opened, reopened, synchronize, closed]
+
+# One preview deploy per PR at a time; a newer push supersedes the running one.
+# The destroy job shares the group, so closing a PR cancels a deploy still in
+# flight rather than racing it.
+concurrency:
+  group: fly-preview-${{ github.event.number }}
+  cancel-in-progress: true
+
+env:
+  FLY_APP: piko-pr-${{ github.event.number }}
+  FLY_ORG: ${{ vars.FLY_ORG }}
+  FLY_REGION: fra
+  PREVIEW_MACHINES: 2
+
+jobs:
+  deploy:
+    name: Deploy preview
+    if: >-
+      vars.FLY_ORG != '' &&
+      github.event.action != 'closed' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      github.event.pull_request.user.login != 'dependabot[bot]'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pull-requests: write
+    steps:
+      - uses: actions/checkout@v5
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+
+      - name: Refuse anything but a preview app
+        # Every flyctl call below passes -a "$FLY_APP". Should the name ever be
+        # wrong (an empty PR number, a bad edit), stop here instead of
+        # deploying over some other app in the org, such as prod.
+        run: |
+          if ! [[ "$FLY_APP" =~ ^piko-pr-[0-9]+$ ]]; then
+            echo "Unsafe preview app name: $FLY_APP" >&2
+            exit 1
+          fi
+
+      - name: Create the preview app and its secrets
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_PREVIEW_TOKEN }}
+          # Passed via env, not inlined into the script, so the values stay
+          # off the command line and are masked in logs.
+          PREVIEW_ADMIN_PASSWORD: ${{ secrets.PREVIEW_ADMIN_PASSWORD }}
+          KEYTANA_PUBLIC_KEY: ${{ secrets.KEYTANA_PUBLIC_KEY }}
+        run: |
+          if [ -z "$PREVIEW_ADMIN_PASSWORD" ]; then
+            echo "::error::Set the PREVIEW_ADMIN_PASSWORD repository secret: the public preview's admin panel login."
+            exit 1
+          fi
+
+          if flyctl status -a "$FLY_APP" >/dev/null 2>&1; then
+            echo "App $FLY_APP already exists."
+          else
+            flyctl apps create "$FLY_APP" --org "$FLY_ORG"
+          fi
+
+          # Secrets are staged and applied by the deploy below. Each is set
+          # only when missing, so pushes don't restart machines for nothing,
+          # and an app created before a repo secret existed still picks it up
+          # on its next push.
+          existing=$(flyctl secrets list -a "$FLY_APP" --json | jq -r '.[].name')
+
+          if ! grep -qx ADMIN_PASSWORD <<<"$existing"; then
+            flyctl secrets set -a "$FLY_APP" --stage \
+              ADMIN_PASSWORD="$PREVIEW_ADMIN_PASSWORD"
+          fi
+
+          if grep -qx KEYTANA_PUBLIC_KEY <<<"$existing"; then
+            echo "Upstream auth already configured."
+          elif [ -n "$KEYTANA_PUBLIC_KEY" ]; then
+            flyctl secrets set -a "$FLY_APP" --stage \
+              KEYTANA_PUBLIC_KEY="$KEYTANA_PUBLIC_KEY" \
+              UPSTREAM_ENDPOINTS_CLAIM=endpoint_id
+          else
+            echo "::warning::KEYTANA_PUBLIC_KEY is not set, so upstream auth is DISABLED on $FLY_APP: anyone with the URL can register endpoints."
+          fi
+
+      - name: Deploy the branch
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_PREVIEW_TOKEN }}
+        # -a overrides the prod app name in fly.toml; everything else (ports,
+        # checks, kill_timeout, primary_region fra) is the same config prod
+        # runs. --ha=false stops
+        # the first deploy provisioning a standby per process; the count is
+        # set explicitly below instead. 512MB is plenty for preview traffic.
+        run: |
+          flyctl deploy -a "$FLY_APP" --config fly.toml --remote-only \
+            --ha=false --vm-memory 512
+          flyctl scale count "$PREVIEW_MACHINES" -a "$FLY_APP" \
+            --region "$FLY_REGION" --vm-memory 512 --yes
+
+      - name: Wait for every node to be healthy
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_PREVIEW_TOKEN }}
+          ADMIN_URL: https://${{ env.FLY_APP }}.fly.dev:8002
+        run: |
+          curl --fail --silent --show-error \
+            --retry 12 --retry-all-errors --retry-delay 5 \
+            --output /dev/null "$ADMIN_URL/health"
+
+          for attempt in $(seq 1 24); do
+            checks=$(flyctl checks list -a "$FLY_APP" --json 2>/dev/null || echo '{}')
+            total=$(jq '[.[][]?] | length' <<<"$checks")
+            failing=$(jq '[.[][]? | select(.status != "passing")] | length' <<<"$checks")
+            if [ "$total" -gt 0 ] && [ "$failing" -eq 0 ]; then
+              flyctl status -a "$FLY_APP"
+              exit 0
+            fi
+            echo "Waiting for health checks ($failing/$total not passing, attempt $attempt/24)."
+            sleep 5
+          done
+          flyctl checks list -a "$FLY_APP"
+          exit 1
+
+      - name: Comment the preview URLs on the PR
+        uses: actions/github-script@v7
+        env:
+          HOST: ${{ env.FLY_APP }}.fly.dev
+          MACHINES: ${{ env.PREVIEW_MACHINES }}
+          AUTH: ${{ secrets.KEYTANA_PUBLIC_KEY != '' && 'license token required (`--connect.token`)' || '**disabled**' }}
+        with:
+          script: |
+            const marker = '<!-- fly-preview -->'
+            const host = process.env.HOST
+            const body = [
+              marker,
+              `🚀 **Preview cluster deployed** (${process.env.MACHINES} nodes, \`${context.payload.pull_request.head.sha.slice(0, 7)}\`)`,
+              '',
+              '| | |',
+              '|---|---|',
+              `| Proxy | https://${host} |`,
+              `| Upstream | https://${host}:8001 (auth ${process.env.AUTH}) |`,
+              `| Admin panel | https://${host}:8002 (password: the \`PREVIEW_ADMIN_PASSWORD\` secret) |`,
+              '',
+              '```sh',
+              `piko agent http my-endpoint 3000 --connect.url https://${host}:8001`,
+              `curl -H 'x-piko-endpoint: my-endpoint' https://${host}/`,
+              `piko forward tcp 6000 my-endpoint --connect.url https://${host}`,
+              '```',
+              '',
+              'Redeployed on every push; destroyed when this PR closes.',
+            ].join('\n')
+            const { data: comments } = await github.rest.issues.listComments({
+              ...context.repo, issue_number: context.issue.number,
+            })
+            const existing = comments.find((c) => c.body?.includes(marker))
+            if (existing) {
+              await github.rest.issues.updateComment({ ...context.repo, comment_id: existing.id, body })
+            } else {
+              await github.rest.issues.createComment({ ...context.repo, issue_number: context.issue.number, body })
+            }
+
+  destroy:
+    name: Destroy preview
+    if: vars.FLY_ORG != '' && github.event.action == 'closed'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: superfly/flyctl-actions/setup-flyctl@master
+      - name: Destroy the preview app
+        env:
+          FLY_API_TOKEN: ${{ secrets.FLY_PREVIEW_TOKEN }}
+        # The name guard matters most here: this is the one step that deletes.
+        # A PR that never built a preview (a fork, Dependabot) has no app, so
+        # a missing app isn't an error.
+        run: |
+          if ! [[ "$FLY_APP" =~ ^piko-pr-[0-9]+$ ]]; then
+            echo "Unsafe preview app name: $FLY_APP" >&2
+            exit 1
+          fi
+          if flyctl status -a "$FLY_APP" >/dev/null 2>&1; then
+            flyctl apps destroy "$FLY_APP" --yes
+          else
+            echo "No preview app $FLY_APP to destroy."
+          fi

@@ -5,6 +5,10 @@ on:
   push:
     branches:
       - main
+    # A push that only changes CI config (such as the PR preview workflow)
+    # ships no new server code, so it shouldn't roll the prod cluster.
+    paths-ignore:
+      - '.github/**'
 jobs:
   deploy:
     name: Deploy Piko cluster
