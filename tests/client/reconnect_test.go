@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -23,7 +24,7 @@ import (
 // TestUpstream_ReconnectWhenServerShutsDown tests that a listener reconnects
 // when the node it's connected to shuts down, as happens to every node during
 // a deploy, rather than treating the server closing the session as the
-// listener being closed.
+// listener being closed. The connection changes are reported along the way.
 func TestUpstream_ReconnectWhenServerShutsDown(t *testing.T) {
 	node1 := cluster.NewNode()
 	node1.Start()
@@ -38,6 +39,7 @@ func TestUpstream_ReconnectWhenServerShutsDown(t *testing.T) {
 	// reach node2.
 	relay := newRelay(t, node1.UpstreamAddr())
 
+	var changes connectionChanges
 	upstream := client.Upstream{
 		URL: &url.URL{
 			Scheme: "http",
@@ -45,9 +47,11 @@ func TestUpstream_ReconnectWhenServerShutsDown(t *testing.T) {
 		},
 		MinReconnectBackoff: 10 * time.Millisecond,
 		MaxReconnectBackoff: 100 * time.Millisecond,
+		OnConnectionChange:  changes.Add,
 	}
 	ln, err := upstream.Listen(context.Background(), "my-endpoint")
 	require.NoError(t, err)
+	assert.Equal(t, []bool{true}, changes.Get())
 
 	serveErr := make(chan error, 1)
 	go func() {
@@ -74,6 +78,7 @@ func TestUpstream_ReconnectWhenServerShutsDown(t *testing.T) {
 		t.Fatalf("listener stopped instead of reconnecting: %s", err)
 	default:
 	}
+	assert.Equal(t, []bool{true, false, true}, changes.Get())
 
 	// Closing the listener still stops it for good.
 	require.NoError(t, ln.Close())
@@ -82,6 +87,76 @@ func TestUpstream_ReconnectWhenServerShutsDown(t *testing.T) {
 		assert.True(t, errors.Is(err, client.ErrClosed), err)
 	case <-time.After(5 * time.Second):
 		t.Fatal("listener didn't close")
+	}
+	// Closing the listener isn't reported as losing the connection.
+	assert.Equal(t, []bool{true, false, true}, changes.Get())
+}
+
+// connectionChanges records the changes reported by OnConnectionChange.
+type connectionChanges struct {
+	mu      sync.Mutex
+	changes []bool
+}
+
+func (c *connectionChanges) Add(connected bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.changes = append(c.changes, connected)
+}
+
+func (c *connectionChanges) Get() []bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return append([]bool(nil), c.changes...)
+}
+
+// TestUpstream_ReconnectWhenConnectionDrops tests that a listener reconnects
+// when its connection drops without the server closing it, such as when the
+// network drops, and reports the connection changes along the way.
+func TestUpstream_ReconnectWhenConnectionDrops(t *testing.T) {
+	node := cluster.NewNode()
+	node.Start()
+	defer node.Stop()
+
+	relay := newRelay(t, node.UpstreamAddr())
+
+	var changes connectionChanges
+	upstream := client.Upstream{
+		URL: &url.URL{
+			Scheme: "http",
+			Host:   relay.Addr(),
+		},
+		MinReconnectBackoff: 10 * time.Millisecond,
+		MaxReconnectBackoff: 100 * time.Millisecond,
+		OnConnectionChange:  changes.Add,
+	}
+	ln, err := upstream.Listen(context.Background(), "my-endpoint")
+	require.NoError(t, err)
+	defer ln.Close()
+
+	serveErr := make(chan error, 1)
+	go func() {
+		serveErr <- http.Serve(ln, http.HandlerFunc(
+			func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = io.WriteString(w, "ok")
+			},
+		))
+	}()
+
+	relay.Drop()
+
+	assert.Eventually(t, func() bool {
+		return len(changes.Get()) == 3
+	}, 10*time.Second, 10*time.Millisecond, "upstream didn't reconnect")
+	assert.Equal(t, []bool{true, false, true}, changes.Get())
+	assert.Eventually(t, func() bool {
+		return get(node.ProxyAddr()) == http.StatusOK
+	}, 5*time.Second, 10*time.Millisecond)
+
+	select {
+	case err := <-serveErr:
+		t.Fatalf("listener stopped instead of reconnecting: %s", err)
+	default:
 	}
 }
 
@@ -101,6 +176,9 @@ func get(proxyAddr string) int {
 type relay struct {
 	ln     net.Listener
 	target atomic.Value
+
+	mu    sync.Mutex
+	conns []net.Conn
 }
 
 func newRelay(t *testing.T, target string) *relay {
@@ -130,6 +208,16 @@ func (r *relay) SetTarget(target string) {
 	r.target.Store(target)
 }
 
+// Drop closes every relayed connection, without either end closing it first.
+func (r *relay) Drop() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, conn := range r.conns {
+		conn.Close()
+	}
+	r.conns = nil
+}
+
 func (r *relay) forward(conn net.Conn) {
 	defer conn.Close()
 	upstream, err := net.Dial("tcp", r.target.Load().(string))
@@ -137,6 +225,11 @@ func (r *relay) forward(conn net.Conn) {
 		return
 	}
 	defer upstream.Close()
+
+	r.mu.Lock()
+	r.conns = append(r.conns, conn, upstream)
+	r.mu.Unlock()
+
 	go func() {
 		_, _ = io.Copy(upstream, conn)
 		upstream.Close()

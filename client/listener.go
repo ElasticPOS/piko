@@ -101,6 +101,7 @@ func (l *listener) AcceptWithContext(ctx context.Context) (net.Conn, error) {
 		}
 
 		l.logger.Warn("disconnected; reconnecting", zap.Error(err))
+		l.onConnectionChange(false)
 
 		if err := l.connect(l.closeCtx); err != nil {
 			if l.closeCtx.Err() != nil {
@@ -151,7 +152,16 @@ func (l *listener) connect(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	if err := l.setSession(sess); err != nil {
+		return err
+	}
+	// Reported once the session is in place, and outside the lock, so the
+	// callback can't block Close or Shutdown.
+	l.onConnectionChange(true)
+	return nil
+}
 
+func (l *listener) setSession(sess *yamux.Session) error {
 	l.mu.Lock()
 	defer l.mu.Unlock()
 
@@ -170,6 +180,12 @@ func (l *listener) connect(ctx context.Context) error {
 	}
 	l.sess = sess
 	return nil
+}
+
+func (l *listener) onConnectionChange(connected bool) {
+	if l.upstream.OnConnectionChange != nil {
+		l.upstream.OnConnectionChange(connected)
+	}
 }
 
 func (l *listener) session() *yamux.Session {

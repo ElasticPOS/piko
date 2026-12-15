@@ -103,6 +103,22 @@ type Upstream struct {
 
 	// Logger is an optional logger to log connection state changes.
 	Logger Logger
+
+	// OnConnectionChange is an optional callback, called with true each time
+	// a listener connects to the Piko server and with false as soon as it
+	// loses that connection.
+	//
+	// A listener reconnects by itself when the connection is lost, such as
+	// when the network drops or the node it's connected to shuts down, so a
+	// listener may report false and then true again without ever returning
+	// an error. Use this to report whether the endpoint is reachable, rather
+	// than whether the listener is still running.
+	//
+	// Isn't called when the listener is closed with Close or Shutdown.
+	//
+	// It's called from the goroutine accepting connections, so it must not
+	// block.
+	OnConnectionChange func(connected bool)
 }
 
 // Listen listens for connections on the given endpoint.
