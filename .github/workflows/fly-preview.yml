@@ -3,7 +3,7 @@
 # Every pull request deploys its branch to its OWN throwaway Fly app,
 # `piko-pr-<number>`, apart from production (`piko-fragrant-voice-7319`). The
 # app is destroyed when the PR closes, whether merged or not. Nothing here
-# touches the prod app: fly-deploy.yml still only deploys on push to main.
+# touches the prod app: fly-deploy.yml only deploys a pushed version tag.
 #
 # Isolation from prod: entrypoint.sh discovers cluster members through
 # `${FLY_APP_NAME}.internal`, which only resolves the machines of that one app,
