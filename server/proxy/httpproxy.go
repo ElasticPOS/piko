@@ -69,6 +69,7 @@ func (p *HTTPProxy) ServeHTTP(
 	r *http.Request,
 	endpointID string,
 	group string,
+	preferred string,
 ) {
 	// Whether the request was forwarded from another Piko node.
 	forwarded := r.Header.Get("x-piko-forward") == "true"
@@ -77,7 +78,7 @@ func (p *HTTPProxy) ServeHTTP(
 	// of those upstreams. Note this includes remote nodes that are reporting
 	// they have an available upstream. We don't allow multiple hops, so if
 	// forwarded is true we only select from local nodes.
-	upstream, ok := p.upstreams.Select(endpointID, group, !forwarded)
+	upstream, ok := p.selectUpstream(endpointID, group, preferred, !forwarded)
 	if !ok {
 		p.logger.Warn(
 			"no available upstreams",
@@ -102,6 +103,26 @@ func (p *HTTPProxy) ServeHTTP(
 	}
 
 	p.ServeHTTPWithUpstream(w, r, endpointID, upstream)
+}
+
+// selectUpstream selects an upstream in the group if one is given, or
+// otherwise one in the preferred group, falling back to any upstream on the
+// endpoint when the preferred group has none (see GroupCookie).
+//
+// A request forwarded for a preferred group still carries its cookie, so the
+// node it's forwarded to prefers the same group.
+func (p *HTTPProxy) selectUpstream(
+	endpointID string,
+	group string,
+	preferred string,
+	allowForward bool,
+) (upstream.Upstream, bool) {
+	if group == "" && preferred != "" {
+		if u, ok := p.upstreams.Select(endpointID, preferred, allowForward); ok {
+			return u, true
+		}
+	}
+	return p.upstreams.Select(endpointID, group, allowForward)
 }
 
 func (p *HTTPProxy) ServeHTTPWithUpstream(

@@ -4,12 +4,59 @@ import (
 	"net/http"
 	"net/url"
 	"strings"
+
+	pikogroup "github.com/andydunstall/piko/pkg/group"
 )
 
 // groupPathPrefix prefixes a request path that addresses a group of upstreams
 // within an endpoint, such as '/_g/branch-1/api/orders' which addresses group
 // 'branch-1'.
 const groupPathPrefix = "/_g/"
+
+// GroupCookie names the cookie a browser keeps its preferred group in.
+//
+// A web app served by its upstreams can't address a group with a path prefix,
+// as its pages load their scripts and call their API from absolute paths that
+// drop the prefix. The cookie travels with every such request instead, so the
+// page and everything it loads come from the same group.
+//
+// Unlike the path prefix, the cookie is only a preference: if no upstream in
+// the group is connected, the request is load balanced among every upstream
+// on the endpoint as though there were no cookie. A cookie left behind for a
+// group that has gone, such as a branch whose till was moved, then never
+// stops the page loading.
+const GroupCookie = "piko_group"
+
+// groupListPath is the path that lists the groups within an endpoint (see
+// Server.listGroups). It names no group, so it never addresses an upstream's
+// own path.
+const groupListPath = groupPathPrefix
+
+// PreferredGroupFromRequest returns the group named by the request's group
+// cookie (see GroupCookie), or an empty string if it has none or it names no
+// valid group.
+//
+// Only a request that doesn't address a group by its path uses the
+// preference, as the path is explicit.
+func PreferredGroupFromRequest(r *http.Request) string {
+	cookie, err := r.Cookie(GroupCookie)
+	if err != nil {
+		return ""
+	}
+	if err := pikogroup.Validate(cookie.Value); err != nil {
+		return ""
+	}
+	return cookie.Value
+}
+
+// isGroupListRequest returns whether the request asks Piko for the groups
+// within the endpoint, rather than being proxied to an upstream.
+func isGroupListRequest(r *http.Request) bool {
+	if r.Method != http.MethodGet && r.Method != http.MethodHead {
+		return false
+	}
+	return r.URL.EscapedPath() == groupListPath
+}
 
 // GroupFromRequest returns the upstream group addressed by the request, or an
 // empty string if the request doesn't address a group.

@@ -142,6 +142,39 @@ func TestCluster_Proxy(t *testing.T) {
 		body, err := io.ReadAll(resp.Body)
 		assert.NoError(t, err)
 		assert.Equal(t, "/foo", string(body))
+
+		// Node 2 lists the group held by node 1.
+
+		req, _ = http.NewRequest(
+			http.MethodGet,
+			"http://"+manager.Nodes()[1].ProxyAddr()+"/_g/",
+			nil,
+		)
+		req.Header.Add("x-piko-endpoint", "my-endpoint")
+		listResp, err := httpClient.Do(req)
+		assert.NoError(t, err)
+		defer listResp.Body.Close()
+		body, err = io.ReadAll(listResp.Body)
+		assert.NoError(t, err)
+		assert.JSONEq(t, `{"groups":["branch-1"]}`, string(body))
+
+		// A request preferring the group by cookie is forwarded to it too,
+		// and the node holding it prefers the same group.
+
+		req, _ = http.NewRequest(
+			http.MethodGet,
+			"http://"+manager.Nodes()[1].ProxyAddr()+"/foo",
+			nil,
+		)
+		req.Header.Add("x-piko-endpoint", "my-endpoint")
+		req.Header.Add("Cookie", "piko_group=branch-1")
+		cookieResp, err := httpClient.Do(req)
+		assert.NoError(t, err)
+		defer cookieResp.Body.Close()
+		assert.Equal(t, http.StatusOK, cookieResp.StatusCode)
+		body, err = io.ReadAll(cookieResp.Body)
+		assert.NoError(t, err)
+		assert.Equal(t, "/foo", string(body))
 	})
 
 	t.Run("tcp", func(t *testing.T) {
