@@ -144,6 +144,26 @@ upstream on the endpoint.
 If no upstream has joined the addressed group, Piko replies `502` rather than
 falling back to the endpoint's other upstreams.
 
+A web app served by your upstreams usually can't carry the prefix, as its pages
+load scripts and call APIs from absolute paths. A browser can prefer a group
+with the `piko_group` cookie instead, so a page and everything it loads come
+from the same group:
+```
+$ curl --cookie piko_group=branch-1 http://my-endpoint.piko.example.com/
+```
+
+Unlike the prefix the cookie is only a preference: if no upstream has joined
+its group, the request is load balanced among the endpoint's upstreams as though
+there were no cookie, so a cookie left for a group that has gone never stops a
+page loading. A request with a prefix ignores the cookie.
+
+`GET /_g/` lists the groups with a connected upstream on the endpoint, on any
+node, rather than being proxied:
+```
+$ curl http://my-endpoint.piko.example.com/_g/
+{"groups":["branch-1","branch-2"]}
+```
+
 With TCP there is no request path to carry a group, so Piko forward names it
 with a flag instead:
 ```

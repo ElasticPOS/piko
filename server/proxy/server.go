@@ -22,6 +22,8 @@ import (
 )
 
 type Server struct {
+	upstreams upstream.Manager
+
 	httpProxy *HTTPProxy
 	tcpProxy  *TCPProxy
 
@@ -44,6 +46,7 @@ func NewServer(
 
 	router := gin.New()
 	s := &Server{
+		upstreams: upstreams,
 		httpProxy: httpProxy,
 		tcpProxy:  NewTCPProxy(upstreams, httpProxy, logger),
 		httpServer: &http.Server{
@@ -149,10 +152,38 @@ func (s *Server) proxyHTTPRoute(c *gin.Context) {
 	}
 
 	// The token scopes the client to an endpoint, not to the groups within it,
-	// so the group is read after the endpoint is authorized.
-	group := GroupFromRequest(c.Request)
+	// so the groups are listed and read after the endpoint is authorized.
+	if isGroupListRequest(c.Request) {
+		s.listGroups(c, endpointID)
+		return
+	}
 
-	s.httpProxy.ServeHTTP(c.Writer, c.Request, endpointID, group)
+	group := GroupFromRequest(c.Request)
+	preferred := ""
+	if group == "" {
+		preferred = PreferredGroupFromRequest(c.Request)
+	}
+
+	s.httpProxy.ServeHTTP(c.Writer, c.Request, endpointID, group, preferred)
+}
+
+type listGroupsResponse struct {
+	Groups []string `json:"groups"`
+}
+
+// listGroups responds with the groups within the endpoint that have a
+// connected upstream, so a client can find the groups to address, such as a
+// till in each of a customer's branches.
+//
+// The groups are routing keys, not credentials: each upstream still
+// authenticates the requests addressed to it.
+func (s *Server) listGroups(c *gin.Context, endpointID string) {
+	// Upstreams come and go, so a cached list would address groups that have
+	// gone.
+	c.Header("Cache-Control", "no-store")
+	c.JSON(http.StatusOK, listGroupsResponse{
+		Groups: s.upstreams.Groups(endpointID),
+	})
 }
 
 func (s *Server) proxyTCPRoute(c *gin.Context) {

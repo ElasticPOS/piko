@@ -26,6 +26,11 @@ import (
 
 type fakeManager struct {
 	handler func(endpointID string, group string, allowForward bool) (upstream.Upstream, bool)
+	groups  func(endpointID string) []string
+}
+
+func (m *fakeManager) Groups(endpointID string) []string {
+	return m.groups(endpointID)
 }
 
 func (m *fakeManager) Select(
@@ -936,4 +941,234 @@ func TestEndpointIDFromRequest(t *testing.T) {
 		})
 		assert.Equal(t, "", endpointID)
 	})
+}
+
+// serveTestProxy starts a proxy server for the manager and returns its
+// address.
+func serveTestProxy(t *testing.T, m upstream.Manager) string {
+	t.Helper()
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+
+	s := NewServer(m, config.Default().Proxy, nil, nil, nil, log.NewNopLogger())
+	go func() {
+		_ = s.Serve(ln)
+	}()
+	t.Cleanup(func() { _ = s.Shutdown(context.TODO()) })
+
+	return ln.Addr().String()
+}
+
+// getWithCookie sends a GET for the path on my-endpoint, with the cookie
+// header if given, and returns the status and body.
+func getWithCookie(t *testing.T, addr string, path string, cookie string) (int, string) {
+	t.Helper()
+
+	req, err := http.NewRequest(http.MethodGet, "http://"+addr+path, nil)
+	require.NoError(t, err)
+	req.Header.Add("x-piko-endpoint", "my-endpoint")
+	if cookie != "" {
+		req.Header.Set("Cookie", cookie)
+	}
+
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(resp.Body)
+	require.NoError(t, err)
+	return resp.StatusCode, string(body)
+}
+
+// TestServer_HTTPGroupCookie tests the group cookie routes a request whose
+// path addresses no group, which is how a web app served by its upstreams
+// stays on one group.
+func TestServer_HTTPGroupCookie(t *testing.T) {
+	newUpstreams := func(t *testing.T) map[string]*httptest.Server {
+		upstreams := map[string]*httptest.Server{}
+		for _, group := range []string{"", "branch-1", "branch-2"} {
+			name := group
+			if name == "" {
+				name = "any"
+			}
+			upstreams[group] = httptest.NewServer(http.HandlerFunc(
+				func(w http.ResponseWriter, r *http.Request) {
+					// A preferred group is never added to the path.
+					assert.Equal(t, "/panel/", r.URL.Path)
+					// nolint
+					w.Write([]byte(name))
+				},
+			))
+			t.Cleanup(upstreams[group].Close)
+		}
+		return upstreams
+	}
+
+	// selecting returns a manager with an upstream in each of the given
+	// groups, recording the groups asked for.
+	selecting := func(
+		upstreams map[string]*httptest.Server,
+		asked *[]string,
+		connected ...string,
+	) *fakeManager {
+		return &fakeManager{
+			handler: func(endpointID string, group string, _ bool) (upstream.Upstream, bool) {
+				assert.Equal(t, "my-endpoint", endpointID)
+				*asked = append(*asked, group)
+				if group != "" && !containsString(connected, group) {
+					return nil, false
+				}
+				return &tcpUpstream{addr: upstreams[group].Listener.Addr().String()}, true
+			},
+		}
+	}
+
+	t.Run("routes to the preferred group", func(t *testing.T) {
+		var asked []string
+		addr := serveTestProxy(t, selecting(newUpstreams(t), &asked, "branch-1", "branch-2"))
+
+		status, body := getWithCookie(t, addr, "/panel/", "piko_group=branch-2")
+		assert.Equal(t, http.StatusOK, status)
+		assert.Equal(t, "branch-2", body)
+		assert.Equal(t, []string{"branch-2"}, asked)
+	})
+
+	// A cookie left for a group that has gone, such as a branch whose till
+	// moved, must never stop the page loading.
+	t.Run("falls back to any upstream when the group has none", func(t *testing.T) {
+		var asked []string
+		addr := serveTestProxy(t, selecting(newUpstreams(t), &asked, "branch-1"))
+
+		status, body := getWithCookie(t, addr, "/panel/", "piko_group=branch-gone")
+		assert.Equal(t, http.StatusOK, status)
+		assert.Equal(t, "any", body)
+		assert.Equal(t, []string{"branch-gone", ""}, asked)
+	})
+
+	t.Run("without a cookie any upstream serves", func(t *testing.T) {
+		var asked []string
+		addr := serveTestProxy(t, selecting(newUpstreams(t), &asked, "branch-1"))
+
+		status, body := getWithCookie(t, addr, "/panel/", "")
+		assert.Equal(t, http.StatusOK, status)
+		assert.Equal(t, "any", body)
+		assert.Equal(t, []string{""}, asked)
+	})
+
+	t.Run("an invalid cookie is ignored", func(t *testing.T) {
+		var asked []string
+		addr := serveTestProxy(t, selecting(newUpstreams(t), &asked, "branch-1"))
+
+		status, body := getWithCookie(t, addr, "/panel/", "piko_group=branch%2F1")
+		assert.Equal(t, http.StatusOK, status)
+		assert.Equal(t, "any", body)
+		assert.Equal(t, []string{""}, asked)
+	})
+
+	// The path is explicit, so a request addressing a group is never served
+	// by another one, whatever its cookie says.
+	t.Run("the path prefix wins over the cookie", func(t *testing.T) {
+		var asked []string
+		addr := serveTestProxy(t, selecting(newUpstreams(t), &asked, "branch-1", "branch-2"))
+
+		status, body := getWithCookie(t, addr, "/_g/branch-1/panel/", "piko_group=branch-2")
+		assert.Equal(t, http.StatusOK, status)
+		assert.Equal(t, "branch-1", body)
+		assert.Equal(t, []string{"branch-1"}, asked)
+	})
+}
+
+// TestServer_ListGroups tests GET /_g/ lists the endpoint's connected
+// groups, rather than being proxied to an upstream.
+func TestServer_ListGroups(t *testing.T) {
+	t.Run("lists the groups", func(t *testing.T) {
+		addr := serveTestProxy(t, &fakeManager{
+			handler: func(string, string, bool) (upstream.Upstream, bool) {
+				t.Error("listing the groups was proxied to an upstream")
+				return nil, false
+			},
+			groups: func(endpointID string) []string {
+				assert.Equal(t, "my-endpoint", endpointID)
+				return []string{"branch-1", "branch-2"}
+			},
+		})
+
+		req, err := http.NewRequest(http.MethodGet, "http://"+addr+"/_g/", nil)
+		require.NoError(t, err)
+		req.Header.Add("x-piko-endpoint", "my-endpoint")
+		resp, err := http.DefaultClient.Do(req)
+		require.NoError(t, err)
+		defer resp.Body.Close()
+
+		assert.Equal(t, http.StatusOK, resp.StatusCode)
+		assert.Equal(t, "no-store", resp.Header.Get("Cache-Control"))
+		var body listGroupsResponse
+		require.NoError(t, json.NewDecoder(resp.Body).Decode(&body))
+		assert.Equal(t, []string{"branch-1", "branch-2"}, body.Groups)
+	})
+
+	// A client tells an endpoint without groups from one with several by the
+	// list, so it is an empty list, not null.
+	t.Run("an endpoint without groups lists none", func(t *testing.T) {
+		addr := serveTestProxy(t, &fakeManager{
+			groups: func(string) []string { return []string{} },
+		})
+
+		status, body := getWithCookie(t, addr, "/_g/", "")
+		assert.Equal(t, http.StatusOK, status)
+		assert.JSONEq(t, `{"groups":[]}`, body)
+	})
+}
+
+func containsString(values []string, value string) bool {
+	for _, v := range values {
+		if v == value {
+			return true
+		}
+	}
+	return false
+}
+
+// Tests a client whose token doesn't permit the endpoint can't list its
+// groups, as the groups are read only once the endpoint is authorized.
+func TestServer_ListGroupsNotPermitted(t *testing.T) {
+	verifier := auth.NewMultiTenantVerifier(&fakeVerifier{
+		handler: func(string) (*auth.Token, error) {
+			return &auth.Token{
+				Expiry:    time.Now().Add(time.Hour),
+				Endpoints: []string{"other-endpoint"},
+			}, nil
+		},
+	}, nil)
+
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	require.NoError(t, err)
+	s := NewServer(
+		&fakeManager{
+			groups: func(string) []string {
+				t.Error("listed the groups of an endpoint the token doesn't permit")
+				return nil
+			},
+		},
+		config.Default().Proxy,
+		nil,
+		verifier,
+		nil,
+		log.NewNopLogger(),
+	)
+	go func() {
+		_ = s.Serve(ln)
+	}()
+	defer s.Shutdown(context.TODO())
+
+	req, err := http.NewRequest(http.MethodGet, "http://"+ln.Addr().String()+"/_g/", nil)
+	require.NoError(t, err)
+	req.Header.Add("x-piko-endpoint", "my-endpoint")
+	req.Header.Add("Authorization", "Bearer 123")
+	resp, err := http.DefaultClient.Do(req)
+	require.NoError(t, err)
+	defer resp.Body.Close()
+
+	assert.Equal(t, http.StatusUnauthorized, resp.StatusCode)
 }

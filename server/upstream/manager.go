@@ -28,6 +28,10 @@ type Manager interface {
 	// be selected, whether it's grouped or not.
 	Select(endpointID string, group string, allowForward bool) (Upstream, bool)
 
+	// Groups returns the groups within the endpoint that have an upstream
+	// connected to any node in the cluster, sorted.
+	Groups(endpointID string) []string
+
 	// AddConn adds a local upstream connection.
 	AddConn(u Upstream)
 
@@ -139,6 +143,12 @@ func (m *LoadBalancedManager) Select(
 		"node_id": node.ID,
 	}).Inc()
 	return NewNodeUpstream(endpointID, group, node, m.tlsConfig), true
+}
+
+func (m *LoadBalancedManager) Groups(endpointID string) []string {
+	// The cluster state already holds the local node's groups alongside every
+	// other node's, so no local lookup is needed.
+	return m.cluster.EndpointGroups(endpointID)
 }
 
 func (m *LoadBalancedManager) AddConn(u Upstream) {

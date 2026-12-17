@@ -1,6 +1,8 @@
 package cluster
 
 import (
+	"sort"
+	"strings"
 	"sync"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -147,6 +149,40 @@ func (s *State) LocalEndpointListeners(endpointID string) int {
 // given key (see GroupKey) on the local node.
 func (s *State) LocalGroupListeners(key string) int {
 	return s.localListeners(groupRoute, key)
+}
+
+// EndpointGroups returns the groups within the endpoint with the given ID
+// that have at least one upstream listener on any reachable node, including
+// the local node, sorted.
+//
+// Like the rest of the state this is eventually consistent, so a group that
+// just connected to another node may not be listed yet.
+func (s *State) EndpointGroups(endpointID string) []string {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
+	prefix := GroupKey(endpointID, "")
+	seen := make(map[string]struct{})
+	for _, node := range s.nodes {
+		if node.ID != s.localID && node.Status != NodeStatusActive {
+			// Ignore unreachable and left nodes, as lookup does.
+			continue
+		}
+		for key, listeners := range node.Groups {
+			group, ok := strings.CutPrefix(key, prefix)
+			if !ok || group == "" || listeners <= 0 {
+				continue
+			}
+			seen[group] = struct{}{}
+		}
+	}
+
+	groups := make([]string, 0, len(seen))
+	for group := range seen {
+		groups = append(groups, group)
+	}
+	sort.Strings(groups)
+	return groups
 }
 
 // OnLocalEndpointUpdate subscribes to changes to the local nodes active
