@@ -36,6 +36,10 @@ func (m *fakeManager) Select(_ string, _ string, _ bool) (Upstream, bool) {
 	return nil, false
 }
 
+func (m *fakeManager) Groups(_ string) []string {
+	return nil
+}
+
 func (m *fakeManager) AddConn(u Upstream) {
 	m.addConnCh <- u
 }

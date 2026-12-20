@@ -306,6 +306,42 @@ func TestProxy_Group(t *testing.T) {
 	m := errorMessage{}
 	assert.NoError(t, json.NewDecoder(strings.NewReader(body)).Decode(&m))
 	assert.Equal(t, "no available upstreams", m.Error)
+
+	// The endpoint lists the groups its upstreams joined.
+
+	status, body = get("/_g/")
+	assert.Equal(t, http.StatusOK, status)
+	assert.JSONEq(t, `{"groups":["branch-1","branch-2"]}`, body)
+
+	getWithCookie := func(path string, cookie string) (int, string) {
+		req, _ := http.NewRequest(
+			http.MethodGet, "http://"+node.ProxyAddr()+path, nil,
+		)
+		req.Header.Add("x-piko-endpoint", "my-endpoint")
+		req.Header.Add("Cookie", cookie)
+
+		resp, err := http.DefaultClient.Do(req)
+		assert.NoError(t, err)
+		defer resp.Body.Close()
+
+		body, err := io.ReadAll(resp.Body)
+		assert.NoError(t, err)
+		return resp.StatusCode, string(body)
+	}
+
+	// A request with the group cookie is served by that group every time,
+	// as a page and the scripts it loads must come from the same upstream.
+	for i := 0; i != 10; i++ {
+		status, body = getWithCookie("/foo", "piko_group=branch-2")
+		assert.Equal(t, http.StatusOK, status)
+		assert.Equal(t, "branch-2 /foo", body)
+	}
+
+	// A cookie for a group nobody has joined falls back to the endpoint,
+	// unlike the path prefix.
+	status, body = getWithCookie("/foo", "piko_group=branch-3")
+	assert.Equal(t, http.StatusOK, status)
+	assert.Contains(t, []string{"branch-1 /foo", "branch-2 /foo"}, body)
 }
 
 func TestProxy_TCP(t *testing.T) {

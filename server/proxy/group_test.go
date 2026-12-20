@@ -77,3 +77,51 @@ func TestWithoutGroupPath(t *testing.T) {
 	assert.Equal(t, "/foo", stripped.URL.Path)
 	assert.Equal(t, "/_g/branch-1/foo", r.URL.Path)
 }
+
+func TestPreferredGroupFromRequest(t *testing.T) {
+	tests := []struct {
+		name   string
+		cookie string
+		want   string
+	}{
+		{name: "no cookie", want: ""},
+		{name: "group", cookie: "piko_group=01KSGQTRXSV3Y5JPEHJYV4PB35", want: "01KSGQTRXSV3Y5JPEHJYV4PB35"},
+		{name: "among other cookies", cookie: "a=b; piko_group=branch-1; c=d", want: "branch-1"},
+		// A group no upstream could register is never addressed.
+		{name: "invalid", cookie: "piko_group=branch/1", want: ""},
+		{name: "dot segment", cookie: "piko_group=..", want: ""},
+		{name: "empty", cookie: "piko_group=", want: ""},
+	}
+	for _, test := range tests {
+		r, err := http.NewRequest(http.MethodGet, "http://example.com/panel/", nil)
+		require.NoError(t, err)
+		if test.cookie != "" {
+			r.Header.Set("Cookie", test.cookie)
+		}
+
+		assert.Equal(t, test.want, PreferredGroupFromRequest(r), test.name)
+	}
+}
+
+func TestIsGroupListRequest(t *testing.T) {
+	tests := []struct {
+		method string
+		path   string
+		want   bool
+	}{
+		{method: http.MethodGet, path: "/_g/", want: true},
+		{method: http.MethodHead, path: "/_g/", want: true},
+		// Anything else is the upstream's to answer.
+		{method: http.MethodPost, path: "/_g/", want: false},
+		{method: http.MethodGet, path: "/_g", want: false},
+		{method: http.MethodGet, path: "/_g/branch-1/", want: false},
+		{method: http.MethodGet, path: "/_g//", want: false},
+		{method: http.MethodGet, path: "/", want: false},
+	}
+	for _, test := range tests {
+		r, err := http.NewRequest(test.method, "http://example.com"+test.path, nil)
+		require.NoError(t, err)
+
+		assert.Equal(t, test.want, isGroupListRequest(r), test.method+" "+test.path)
+	}
+}

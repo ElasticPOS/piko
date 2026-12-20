@@ -408,3 +408,31 @@ func TestState_Groups(t *testing.T) {
 	_, ok = s.LookupGroup("my-endpoint", "branch-1")
 	assert.False(t, ok)
 }
+
+// Tests an endpoint's groups are listed from every reachable node, including
+// the local node, without the groups of other endpoints or of nodes that are
+// unreachable.
+func TestState_EndpointGroups(t *testing.T) {
+	s := NewState(&Node{ID: "local"}, log.NewNopLogger())
+	assert.Equal(t, []string{}, s.EndpointGroups("my-endpoint"))
+
+	s.AddLocalEndpoint("my-endpoint")
+	s.AddLocalGroup("my-endpoint", "branch-2")
+	// Another endpoint's group, whose ID starts with this endpoint's.
+	s.AddLocalGroup("my-endpoint-2", "branch-9")
+
+	s.AddNode(&Node{ID: "remote", Status: NodeStatusActive})
+	assert.True(t, s.UpdateRemoteGroup("remote", "my-endpoint/branch-1", 1))
+	// The same group on two nodes is listed once.
+	assert.True(t, s.UpdateRemoteGroup("remote", "my-endpoint/branch-2", 1))
+
+	s.AddNode(&Node{ID: "unreachable", Status: NodeStatusUnreachable})
+	assert.True(t, s.UpdateRemoteGroup("unreachable", "my-endpoint/branch-3", 1))
+
+	assert.Equal(t, []string{"branch-1", "branch-2"}, s.EndpointGroups("my-endpoint"))
+
+	// A group whose last upstream disconnects is no longer listed.
+	s.RemoveLocalGroup("my-endpoint", "branch-2")
+	assert.True(t, s.RemoveRemoteGroup("remote", "my-endpoint/branch-2"))
+	assert.Equal(t, []string{"branch-1"}, s.EndpointGroups("my-endpoint"))
+}
