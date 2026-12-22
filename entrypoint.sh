@@ -97,10 +97,15 @@ if [ -n "$KEYTANA_PUBLIC_KEY" ]; then
     echo "Upstream JWT auth: ENABLED (RSA)"
     set -- "$@" --upstream.auth.rsa-public-key="${KEYTANA_PUBLIC_KEY}"
 
-    # Where the license carries the permitted endpoints. keytana licenses put a
-    # single endpoint id at the root 'endpoint_id' claim; Piko's built-in
-    # default is 'piko.endpoints'. Override via UPSTREAM_ENDPOINTS_CLAIM.
-    UPSTREAM_ENDPOINTS_CLAIM="${UPSTREAM_ENDPOINTS_CLAIM:-endpoint_id}"
+    # Where the license carries the permitted endpoints; the endpoints of every
+    # listed claim are combined. 'licensee' covers licences from before
+    # endpoints, which register their licensee. Harmony puts the till's own
+    # endpoint at the root 'endpoint_id', and every endpoint it may register in
+    # 'piko.endpoints': its own, plus the ones it was moved off (a till moved to
+    # its customer's shared endpoint keeps its old URL). Without
+    # 'piko.endpoints', a moved till is refused on its old endpoint. Production
+    # sets UPSTREAM_ENDPOINTS_CLAIM as a Fly secret, which overrides this.
+    UPSTREAM_ENDPOINTS_CLAIM="${UPSTREAM_ENDPOINTS_CLAIM:-licensee,endpoint_id,piko.endpoints}"
     echo "Upstream endpoints claim: ${UPSTREAM_ENDPOINTS_CLAIM}"
     set -- "$@" --upstream.auth.endpoints-claim="${UPSTREAM_ENDPOINTS_CLAIM}"
 

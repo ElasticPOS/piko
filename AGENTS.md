@@ -39,6 +39,13 @@ Keep these compatible: tills in the field depend on them.
     upstream, any upstream of the endpoint answers.
 - **No group means the old behaviour:** any upstream of the endpoint. An
   endpoint with one till must keep working exactly as before.
+- **Which endpoints a till may register** comes from its licence, through
+  `UPSTREAM_ENDPOINTS_CLAIM` (`entrypoint.sh`; a Fly secret in production).
+  The endpoints of every listed claim are combined. It must include
+  `piko.endpoints`: Harmony can move a till onto its customer's shared endpoint
+  (ElasticPOS/harmony#147), and the endpoint the till left is authorised only
+  there. Without it, a moved till is refused on its old endpoint. Harmony keeps
+  moves off (`HARMONY_LICENSE_ENDPOINT_MOVES`) until production reads it.
 
 ## Workflow
 - **Changes go through PRs.** Every PR deploys its own preview cluster,
