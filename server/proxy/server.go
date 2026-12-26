@@ -24,6 +24,8 @@ import (
 type Server struct {
 	upstreams upstream.Manager
 
+	homes *homeGroups
+
 	httpProxy *HTTPProxy
 	tcpProxy  *TCPProxy
 
@@ -47,6 +49,7 @@ func NewServer(
 	router := gin.New()
 	s := &Server{
 		upstreams: upstreams,
+		homes:     newHomeGroups(),
 		httpProxy: httpProxy,
 		tcpProxy:  NewTCPProxy(upstreams, httpProxy, logger),
 		httpServer: &http.Server{
@@ -159,6 +162,11 @@ func (s *Server) proxyHTTPRoute(c *gin.Context) {
 	}
 
 	group := GroupFromRequest(c.Request)
+	if group == "" && isAIAppRequest(c.Request) {
+		// Ahead of the cookie: the app itself sends none, and the browser's
+		// may name another till than the one the app registered with.
+		group = s.homes.Get(endpointID, s.upstreams.Groups(endpointID))
+	}
 	preferred := ""
 	if group == "" {
 		preferred = PreferredGroupFromRequest(c.Request)
