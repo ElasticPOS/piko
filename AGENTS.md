@@ -37,6 +37,10 @@ Keep these compatible: tills in the field depend on them.
     `{"groups": [...]}`.
   - The `piko_group` cookie is only a preference: when that group has no
     upstream, any upstream of the endpoint answers.
+  - An AI app's requests (`/mcp`, `/oauth/…`, `/.well-known/oauth-…`) without
+    a prefix all go to the endpoint's home group, the first in order (the
+    oldest branch), whatever the cookie says. While that till is away the
+    answer is 502 for up to 7 days, not another till (`homegroup.go`).
 - **No group means the old behaviour:** any upstream of the endpoint. An
   endpoint with one till must keep working exactly as before.
 
